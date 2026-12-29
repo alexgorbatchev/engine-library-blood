@@ -1,0 +1,204 @@
+namespace engine_library
+
+// The snapshot is opaque to callers. Serialize the whole target when binding a review.
+@derive(std.Json)
+pub struct PlaylistImportTarget {
+    pub title: str
+    pub parent_id: i64
+    priv snapshot: str
+}
+
+@derive(std.Json)
+pub struct PlaylistImportTrack {
+    pub id: i64
+    pub path: str
+    pub origin_track_id: Option<i64>
+    pub origin_database_uuid: Option<str>
+}
+
+@derive(std.Json)
+pub struct PlaylistImportTail {
+    pub id: i64
+    pub title: Option<str>
+    pub parent_id: Option<i64>
+    pub next_id: Option<i64>
+}
+
+@derive(std.Json)
+pub struct PlaylistImportResult {
+    pub playlist: Playlist
+    pub last_edit_time: str
+    pub previous_tail: Option<PlaylistImportTail>
+    pub memberships: Vec<Membership>
+}
+
+// Observe the collection UUID, parent ancestry, and direct sibling rows together.
+pub fn review_playlist_import_target(db: Database, title: str, parent_id: i64) -> PlaylistImportTarget
+    needs { std.sys.Process } fails { Error, std.sys.IoError, std.json.Bad } {
+    let name = title.trim()
+    if name.is_empty() || parent_id < 0 {
+        fail Error.Invalid { message: "expected a playlist title and a root or positive parent ID" }
+    }
+    let rows = std.json.decode<Vec<ImportTargetRow>>(query_json(db, "${import_target_sql(name, parent_id)};")?)?
+    if rows[0].valid != 1 {
+        fail Error.Invalid { message: "invalid import hierarchy or the sibling title is already used" }
+    }
+    PlaylistImportTarget { title: name.clone(), parent_id, snapshot: rows[0].snapshot.clone() }
+}
+
+@derive(std.Json)
+priv struct ImportTargetRow {
+    valid: i64
+    snapshot: str
+}
+
+priv fn import_target_sql(title: str, parent_id: i64) -> str {
+    "WITH RECURSIVE
+        ancestors AS (
+            SELECT * FROM Playlist WHERE id=${parent_id} AND ${parent_id}>0
+            UNION
+            SELECT p.* FROM Playlist p JOIN ancestors a ON p.id=a.parentListId WHERE p.id>0
+        ),
+        siblings AS (
+            SELECT * FROM Playlist WHERE COALESCE(parentListId,0)=${parent_id}
+        ),
+        tail_walk(id) AS (
+            SELECT id FROM siblings WHERE COALESCE(nextListId,0)=0
+            UNION
+            SELECT s.id FROM siblings s JOIN tail_walk w ON s.nextListId=w.id
+        ),
+        collection AS (SELECT NULLIF(uuid,'') AS uuid FROM Information ORDER BY id LIMIT 1)
+    SELECT
+        ((SELECT uuid IS NOT NULL FROM collection) IS 1 AND ${parent_id}>=0
+            AND (${parent_id}=0 OR EXISTS(SELECT 1 FROM ancestors WHERE COALESCE(parentListId,0)=0))
+            AND NOT EXISTS(SELECT 1 FROM ancestors WHERE isPersisted IS NOT 1)
+            AND NOT EXISTS(SELECT 1 FROM siblings WHERE id<=0 OR title=${sql_text(title)})
+            AND (SELECT count(*) FROM siblings WHERE COALESCE(nextListId,0)=0)
+                = (SELECT EXISTS(SELECT 1 FROM siblings))
+            AND (SELECT count(*) FROM tail_walk)=(SELECT count(*) FROM siblings)
+            AND NOT EXISTS(SELECT 1 FROM siblings WHERE nextListId!=0 GROUP BY nextListId HAVING count(*)>1)
+        ) AS valid,
+        json_object('uuid',(SELECT uuid FROM collection),'title',${sql_text(title)},'parent',${parent_id},
+            'ancestors',(SELECT json_group_array(json_array(id,title,parentListId,nextListId,
+                isPersisted,lastEditTime,isExplicitlyExported) ORDER BY id) FROM ancestors),
+            'siblings',(SELECT json_group_array(json_array(id,title,parentListId,nextListId,
+                isPersisted,lastEditTime,isExplicitlyExported) ORDER BY id) FROM siblings)) AS snapshot,
+        (SELECT id FROM siblings WHERE COALESCE(nextListId,0)=0 LIMIT 1) AS tail_id,
+        (SELECT uuid FROM collection) AS uuid"
+}
+
+@derive(std.Json)
+priv struct ImportWriteRow {
+    playlist: str
+    last_edit_time: str
+    previous_tail: Option<str>
+    memberships: str
+}
+
+// Apply a reviewed sequence of existing tracks. File review and history belong to the caller.
+pub fn import_playlist(db: Database, target: PlaylistImportTarget, tracks: Vec<PlaylistImportTrack>)
+    -> PlaylistImportResult needs { std.sys.Process } fails { Error, std.sys.IoError, std.json.Bad } {
+    if target.title.trim().is_empty() || tracks.is_empty() {
+        fail Error.Invalid { message: "playlist import requires a title and at least one resolved track" }
+    }
+    let title = sql_text(target.title)
+    let parent = target.parent_id
+    let target_sql = import_target_sql(target.title, parent)
+    let review = sql_text(target.snapshot)
+    let track_json = sql_text(std.json.encode(tracks))
+    let check_target = guard("EXISTS(SELECT 1 FROM temp.import_target WHERE valid=1 AND snapshot=${review})")
+    let check_tracks = guard("NOT EXISTS(
+        SELECT 1 FROM temp.import_tracks r
+        WHERE NOT EXISTS(SELECT 1 FROM Track t WHERE t.id=r.local_id AND t.path=r.path
+            AND t.originTrackId IS r.raw_id AND t.originDatabaseUuid IS r.raw_uuid)
+        OR (SELECT count(*) FROM Track WHERE path=r.path)!=1
+        OR (SELECT count(*) FROM Track WHERE originTrackId=r.origin_id AND originDatabaseUuid=r.origin_uuid)
+            != (r.raw_id IS NOT NULL)
+    )")
+    let check_playlist = guard("EXISTS(SELECT 1 FROM Playlist p JOIN temp.import_playlist new ON p.id=new.id
+            WHERE p.id>0 AND p.title=${title} AND p.parentListId=${parent} AND p.nextListId=0
+            AND p.isPersisted=1 AND p.isExplicitlyExported=1 AND typeof(p.lastEditTime)='text')
+        AND NOT EXISTS(SELECT 1 FROM Playlist p WHERE p.parentListId=(SELECT id FROM temp.import_playlist))
+        AND (SELECT count(*) FROM Playlist WHERE nextListId=(SELECT id FROM temp.import_playlist))
+            =(SELECT tail_id IS NOT NULL FROM temp.import_target)
+        AND NOT EXISTS(SELECT 1 FROM temp.import_target t WHERE t.tail_id IS NOT NULL
+            AND NOT EXISTS(SELECT 1 FROM Playlist p WHERE p.id=t.tail_id
+                AND p.nextListId=(SELECT id FROM temp.import_playlist)))
+        AND NOT EXISTS(SELECT 1 FROM PlaylistEntity WHERE listId=(SELECT id FROM temp.import_playlist))")
+    let check_members = guard("(SELECT count(*) FROM temp.import_members)=(SELECT count(*) FROM temp.import_tracks)
+        AND (SELECT count(*) FROM PlaylistEntity WHERE listId=(SELECT id FROM temp.import_playlist))
+            =(SELECT count(*) FROM temp.import_tracks)
+        AND NOT EXISTS(SELECT 1 FROM temp.import_members m JOIN temp.import_tracks t USING(pos)
+            LEFT JOIN temp.import_members following ON following.pos=m.pos+1
+            WHERE NOT EXISTS(SELECT 1 FROM PlaylistEntity p WHERE p.id=m.id AND p.id>0
+                AND p.listId=(SELECT id FROM temp.import_playlist)
+                AND p.trackId=t.origin_id AND p.databaseUuid=t.origin_uuid
+                AND p.nextEntityId=COALESCE(following.id,0) AND p.membershipReference=0))")
+    // Insert with a NULL successor to avoid the native tail-insert triggers
+    // selecting a predecessor implicitly. Link the reviewed tail explicitly.
+    // The receipt is materialized under the lock and read only after COMMIT.
+    let output = write_sql(db, "${guard_table()}
+        CREATE TEMP TABLE import_target AS ${target_sql};
+        ${check_target}
+        CREATE TEMP TABLE import_tracks(
+            pos INTEGER PRIMARY KEY, local_id INTEGER NOT NULL UNIQUE CHECK(local_id>0),
+            path TEXT NOT NULL CHECK(path<>''), raw_id INTEGER, raw_uuid TEXT,
+            origin_id INTEGER NOT NULL CHECK(origin_id>0),
+            origin_uuid TEXT NOT NULL CHECK(origin_uuid<>''),
+            UNIQUE(origin_id,origin_uuid), CHECK((raw_id IS NULL)=(raw_uuid IS NULL)));
+        INSERT INTO temp.import_tracks
+            SELECT key,value->>'id',value->>'path',value->>'origin_track_id',value->>'origin_database_uuid',
+                COALESCE(value->>'origin_track_id',value->>'id'),
+                COALESCE(value->>'origin_database_uuid',(SELECT uuid FROM temp.import_target))
+            FROM json_each(${track_json});
+        ${check_tracks}
+        CREATE TEMP TABLE import_tail AS
+            SELECT json_object('id',id,'title',title,'parent_id',parentListId,'next_id',nextListId) AS row
+            FROM Playlist WHERE id=(SELECT tail_id FROM temp.import_target);
+        INSERT INTO Playlist(title,parentListId,isPersisted,nextListId,lastEditTime,isExplicitlyExported)
+            VALUES(${title},${parent},1,NULL,strftime('%Y-%m-%dT%H:%M:%fZ','now'),1);
+        CREATE TEMP TABLE import_playlist AS SELECT last_insert_rowid() AS id WHERE changes()=1;
+        UPDATE Playlist SET nextListId=(SELECT id FROM temp.import_playlist)
+            WHERE id=(SELECT tail_id FROM temp.import_target);
+        UPDATE Playlist SET nextListId=0 WHERE id=(SELECT id FROM temp.import_playlist);
+        ${check_playlist}
+
+        INSERT INTO PlaylistEntity(listId,trackId,databaseUuid,nextEntityId,membershipReference)
+            SELECT (SELECT id FROM temp.import_playlist),origin_id,origin_uuid,0,0
+            FROM temp.import_tracks ORDER BY pos;
+        CREATE TEMP TABLE import_members(pos INTEGER PRIMARY KEY,id INTEGER NOT NULL UNIQUE);
+        INSERT INTO temp.import_members
+            SELECT t.pos,p.id FROM temp.import_tracks t JOIN PlaylistEntity p
+                ON p.listId=(SELECT id FROM temp.import_playlist)
+                AND p.trackId=t.origin_id AND p.databaseUuid=t.origin_uuid;
+        UPDATE PlaylistEntity AS p SET nextEntityId=(
+            SELECT COALESCE(following.id,0) FROM temp.import_members m
+            LEFT JOIN temp.import_members following ON following.pos=m.pos+1 WHERE m.id=p.id)
+            WHERE p.id IN (SELECT m.id FROM temp.import_members m JOIN temp.import_members following
+                ON following.pos=m.pos+1);
+        ${check_members}
+        CREATE TEMP TABLE import_receipt AS SELECT
+            json_object('id',p.id,'title',p.title,'parent_id',p.parentListId,'next_id',p.nextListId) AS playlist,
+            p.lastEditTime AS last_edit_time,
+            (SELECT row FROM temp.import_tail) AS previous_tail,
+            (SELECT json_group_array(json_object('id',e.id,'playlist_id',e.listId,
+                'origin_track_id',e.trackId,'origin_database_uuid',e.databaseUuid,
+                'local_track_id',t.local_id,'next_id',e.nextEntityId,
+                'membership_reference',e.membershipReference) ORDER BY t.pos)
+                FROM temp.import_tracks t JOIN temp.import_members m USING(pos)
+                JOIN PlaylistEntity e ON e.id=m.id) AS memberships
+            FROM Playlist p JOIN temp.import_playlist new ON p.id=new.id;",
+        "SELECT * FROM temp.import_receipt;")?
+    let receipt = std.json.decode<Vec<ImportWriteRow>>(output)?
+    let row = receipt[0]
+    let previous_tail: Option<PlaylistImportTail> = match row.previous_tail {
+        .Some(tail) => .Some(std.json.decode<PlaylistImportTail>(tail)?),
+        .None => .None,
+    }
+    PlaylistImportResult {
+        playlist: std.json.decode<Playlist>(row.playlist)?,
+        last_edit_time: row.last_edit_time.clone(),
+        previous_tail,
+        memberships: std.json.decode<Vec<Membership>>(row.memberships)?,
+    }
+}

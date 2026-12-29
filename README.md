@@ -56,6 +56,16 @@ let tracks = engine_library.tracks_json(db)?
 
 The library leaves performance blobs opaque. The SQLite CLI adapter captures query output in memory. Metadata refresh is a local probe and database update. Application and device validation require separate fixtures.
 
+## Import existing tracks as a playlist
+
+Use `review_playlist_import_target(db, title, parent_id) -> PlaylistImportTarget` during review. Pass `0` for the root. Store the full JSON-serializable target with the ordered `Vec<PlaylistImportTrack>`. Each track holds its local `id`, exact stored `path`, and nullable `origin_track_id` and `origin_database_uuid` as read from the reviewed Track row.
+
+Call `import_playlist(db, target, tracks) -> PlaylistImportResult` with a writable handle. It takes a SQLite immediate write lock before checking the collection UUID, reviewed ancestors and sibling links, title availability, and exact track rows. The destination must have an unambiguous sibling chain and persisted ancestors. Supply at least one track and omit repeated entries during review. A track with both origin columns NULL uses its local ID with the collection UUID if no explicit origin shadows it. Partial or ambiguous origins are rejected. The mutation changes the former tail link, if present, and creates one persisted, explicitly exported playlist and its ordered membership rows.
+
+The result contains the committed playlist, its edit timestamp, the previous tail with its nullable native parent and link, and the entity IDs, successors and origins of every new membership. The new playlist ID is the previous tail's successor after apply. Use those identities with caller-owned snapshots, receipts and undo guards. Stale reviews and write failures roll back the database transaction. An interrupted SQLite process can leave the commit outcome uncertain.
+
+The caller owns M3U decoding and source review, path normalization and ambiguity checks beyond exact stored paths, media disposition, Smartlist policy, Desktop exclusion, and history and undo execution. Import leaves saved Smartlist rows and media files in place.
+
 ## Collection restore and recovery
 
 Hold exclusive write access for the restore, including file and directory changes, and use a caller-owned snapshot output directory. Each database snapshot includes committed WAL pages as of its own backup. Quiesce collection writers for a consistent point across databases and artwork. This library covers the standard Engine collection sections. Engine CLI companion state, Desktop protection, and application undo remain the caller's responsibility.

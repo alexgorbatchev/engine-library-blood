@@ -1,0 +1,177 @@
+namespace engine_library
+
+priv fn import_fixture_tracks(db: Database) -> Vec<PlaylistImportTrack>
+    needs { std.sys.Process } fails { Error, std.sys.IoError } {
+    transaction(db, "DROP TRIGGER trigger_after_insert_Track_fix_origin;
+        INSERT INTO Track(id,path) VALUES(9,'one''s.mp3');
+        INSERT INTO Track(id,path,originTrackId,originDatabaseUuid) VALUES(10,'two.mp3',9,'other');")?
+    [
+        PlaylistImportTrack { id: 10, path: "two.mp3", origin_track_id: .Some(9), origin_database_uuid: .Some("other") },
+        PlaylistImportTrack { id: 9, path: "one's.mp3", origin_track_id: .None, origin_database_uuid: .None },
+    ].to_vec()
+}
+
+test "playlist import returns exact native identities and supports guarded rollback" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("engine-import")?
+        defer std.r#test.TempDir.close(move temp)?
+        let db = create(temp.join("collection.db")?)?
+        let older = create_playlist(db, "Older", 0)?
+        let newer = create_playlist(db, "Newer", 0)?
+        reorder_playlists(db, 0, [newer, older].to_vec())?
+        transaction(db, "UPDATE Playlist SET parentListId=NULL,nextListId=NULL WHERE id=${older};
+            INSERT INTO Smartlist(listUuid,title,rules) VALUES('saved','Saved','opaque');")?
+        let tracks = import_fixture_tracks(db)?
+        add_membership(db, newer, 10)?
+        let first = memberships(db, newer)?[0].id
+        let before_tracks = tracks_json(db)?
+        let before_lists = query_json(db, "SELECT * FROM Playlist ORDER BY id;")?
+        let before_members = query_json(db, "SELECT * FROM PlaylistEntity ORDER BY id;")?
+        let before_saved = query_json(db, "SELECT * FROM Smartlist;")?
+        let target = review_playlist_import_target(db, "  Jazzy '♫'; DROP TABLE Track;  ", 0)?
+        let serialized = std.json.encode(target)
+        let applied = import_playlist(db, std.json.decode<PlaylistImportTarget>(serialized)?, tracks)?
+        let list = applied.playlist.id
+        assert applied.playlist.title == .Some("Jazzy '♫'; DROP TABLE Track;")
+        assert applied.playlist.next_id == .Some(0)
+        assert applied.last_edit_time.ends_with("Z")
+        let tail = applied.previous_tail.get()?
+        assert tail.id == older
+        assert tail.parent_id == .None
+        assert tail.next_id == .None
+        assert playlists(db, 0)?[0].id == newer
+        assert playlists(db, 0)?[1].next_id == .Some(list)
+        assert playlists(db, 0)?[2].id == list
+        let head = applied.memberships[0].clone()
+        let last = applied.memberships[1].clone()
+        assert head.next_id == .Some(last.id)
+        assert last.next_id == .Some(0)
+        assert head.membership_reference == .Some(0)
+        assert head.origin_track_id == .Some(9)
+        assert last.origin_track_id == .Some(9)
+        assert head.origin_database_uuid == .Some("other")
+        assert head.local_track_id == .Some(10)
+        assert last.local_track_id == .Some(9)
+        assert std.json.encode(memberships(db, list)?) == std.json.encode(applied.memberships)
+        assert memberships(db, newer)?[0].id == first
+        assert tracks_json(db)? == before_tracks
+        assert query_json(db, "SELECT * FROM Smartlist;")? == before_saved
+        assert try { let _ = import_playlist(db, target, tracks)?; false }
+            catch { Error.Sqlite { .. } => true, error => fail error }
+
+        // Exercise receipt-based undo with a checked postimage before restoring the tail.
+        let undo = "${guard_table()}
+            ${guard("EXISTS(SELECT 1 FROM Playlist WHERE id=${list} AND nextListId=0
+                    AND title=${sql_text(applied.playlist.title.get()?)} AND parentListId=0
+                    AND isPersisted=1 AND isExplicitlyExported=1 AND lastEditTime=${sql_text(applied.last_edit_time)})
+                AND EXISTS(SELECT 1 FROM Playlist WHERE id=${tail.id} AND nextListId=${list})
+                AND NOT EXISTS(SELECT 1 FROM Playlist WHERE parentListId=${list})
+                AND (SELECT count(*) FROM PlaylistEntity WHERE listId=${list})=2
+                AND EXISTS(SELECT 1 FROM PlaylistEntity WHERE id=${head.id} AND listId=${list} AND nextEntityId=${last.id}
+                    AND trackId=${head.origin_track_id.get()?} AND databaseUuid=${sql_text(head.origin_database_uuid.get()?)}
+                    AND membershipReference=0)
+                AND EXISTS(SELECT 1 FROM PlaylistEntity WHERE id=${last.id} AND listId=${list} AND nextEntityId=0
+                    AND trackId=${last.origin_track_id.get()?} AND databaseUuid=${sql_text(last.origin_database_uuid.get()?)}
+                    AND membershipReference=0)")}
+            UPDATE Playlist SET nextListId=NULL WHERE id=${tail.id};
+            DELETE FROM Playlist WHERE id=${list};"
+        transaction(db, "UPDATE PlaylistEntity SET nextEntityId=0 WHERE id=${head.id};")?
+        assert try { transaction(db, undo)?; false } catch { Error.Sqlite { .. } => true, error => fail error }
+        assert playlists(db, 0)?[2].id == list
+        transaction(db, "UPDATE PlaylistEntity SET nextEntityId=${last.id} WHERE id=${head.id};")?
+        transaction(db, undo)?
+        assert query_json(db, "SELECT * FROM Playlist ORDER BY id;")? == before_lists
+        assert query_json(db, "SELECT * FROM PlaylistEntity ORDER BY id;")? == before_members
+    }
+}
+
+test "playlist import rejects stale or malformed reviews and rolls back late failures" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("engine-import-failure")?
+        defer std.r#test.TempDir.close(move temp)?
+        let db = create(temp.join("collection.db")?)?
+        transaction(db, "UPDATE Information SET uuid='collection-review-fixture';")?
+        let root = create_playlist(db, "Root", 0)?
+        let parent = create_playlist(db, "Parent", root)?
+        let first = create_playlist(db, "First", parent)?
+        let last = create_playlist(db, "Last", parent)?
+        let tracks = import_fixture_tracks(db)?
+        assert try { let _ = review_playlist_import_target(db, "Last", parent)?; false }
+            catch { Error.Invalid { .. } => true, error => fail error }
+        let target = review_playlist_import_target(db, "Set", parent)?
+        assert try { let _ = import_playlist(db, target, Vec<PlaylistImportTrack>.new())?; false }
+            catch { Error.Invalid { .. } => true, error => fail error }
+        assert try { let _ = import_playlist(open(db.path(), false)?, target, tracks)?; false }
+            catch { Error.Invalid { .. } => true, error => fail error }
+        assert try { let _ = import_playlist(db, target, [tracks[0].clone(),tracks[0].clone()].to_vec())?; false }
+            catch { Error.Sqlite { .. } => true, error => fail error }
+
+        let before = query_json(db, "SELECT * FROM Playlist ORDER BY id;")?
+        for statements in [
+            ["UPDATE Playlist SET title='Changed' WHERE id=${root};",
+                "UPDATE Playlist SET title='Root' WHERE id=${root};"],
+            ["UPDATE Playlist SET title='Set' WHERE id=${last};",
+                "UPDATE Playlist SET title='Last' WHERE id=${last};"],
+            ["UPDATE Information SET uuid='other-collection';",
+                "UPDATE Information SET uuid='collection-review-fixture';"],
+            ["UPDATE Track SET path='replacement.mp3' WHERE id=10;",
+                "UPDATE Track SET path='two.mp3' WHERE id=10;"],
+            ["UPDATE Track SET originDatabaseUuid='stale' WHERE id=10;",
+                "UPDATE Track SET originDatabaseUuid='other' WHERE id=10;"],
+            ["INSERT INTO Track(id,path,originTrackId,originDatabaseUuid)
+                    SELECT 11,'shadow.mp3',9,uuid FROM Information;",
+                "DELETE FROM Track WHERE id=11;"],
+            ["CREATE TRIGGER fail_import BEFORE UPDATE OF nextEntityId ON PlaylistEntity
+                    BEGIN SELECT RAISE(IGNORE); END;",
+                "DROP TRIGGER fail_import;"],
+        ] {
+            transaction(db, statements[0])?
+            let current = query_json(db, "SELECT * FROM Playlist ORDER BY id;")?
+            assert try { let _ = import_playlist(db, target, tracks)?; false }
+                catch { Error.Sqlite { .. } => true, error => fail error }
+            assert query_json(db, "SELECT * FROM Playlist ORDER BY id;")? == current
+            assert query_json(db, "SELECT * FROM PlaylistEntity;")? == "[]"
+            transaction(db, statements[1])?
+            assert query_json(db, "SELECT * FROM Playlist ORDER BY id;")? == before
+        }
+        transaction(db, "CREATE TRIGGER fail_second BEFORE INSERT ON PlaylistEntity WHEN NEW.databaseUuid!='other'
+            BEGIN SELECT RAISE(ABORT,'second membership'); END;")?
+        assert try { let _ = import_playlist(db, target, tracks)?; false }
+            catch { Error.Sqlite { message } => message.contains("second membership"), error => fail error }
+        assert query_json(db, "SELECT * FROM Playlist ORDER BY id;")? == before
+        assert query_json(db, "SELECT * FROM PlaylistEntity;")? == "[]"
+        transaction(db, "DROP TRIGGER fail_second;")?
+        let child_target = review_playlist_import_target(db, "First child", first)?
+        let child = import_playlist(db, child_target, [tracks[0].clone()].to_vec())?
+        assert child.previous_tail.is_none()
+        assert playlists(db, first)?[0].id == child.playlist.id
+        reorder_playlists(db, parent, [last, first].to_vec())?
+        assert try { let _ = import_playlist(db, target, tracks)?; false }
+            catch { Error.Sqlite { .. } => true, error => fail error }
+        transaction(db, "UPDATE Playlist SET nextListId=999 WHERE id=${first};")?
+        assert try { let _ = review_playlist_import_target(db, "Set", parent)?; false }
+            catch { Error.Invalid { .. } => true, error => fail error }
+    }
+}
+
+test "playlist import checks the review after a competing writer commits" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("engine-import-contender")?
+        defer std.r#test.TempDir.close(move temp)?
+        let db = create(temp.join("collection.db")?)?
+        let tracks = import_fixture_tracks(db)?
+        let target = review_playlist_import_target(db, "Competing", 0)?
+        let writer = sqlite_child(db.path())?
+        defer std.sys.PipeChild.abort(move writer)
+        let ready = child_statement(mut writer, "BEGIN IMMEDIATE;
+            INSERT INTO Playlist(title,parentListId,isPersisted,nextListId) VALUES('Competing',0,1,0);
+            SELECT 'ready';")?
+        assert ready.contains("ready")
+        assert playlists(db, 0)?.is_empty()
+        std.sys.PipeChild.write_all(mut writer, std.bytes.of_str(".shell sleep 1\nCOMMIT;\n")[..])?
+        assert try { let _ = import_playlist(db, target, tracks)?; false }
+            catch { Error.Sqlite { message } => message.contains("CHECK constraint failed"), error => fail error }
+        assert playlists(db, 0)?.len() == 1
+        assert query_json(db, "SELECT * FROM PlaylistEntity;")? == "[]"
+    }
+}
