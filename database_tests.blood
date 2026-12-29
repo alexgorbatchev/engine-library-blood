@@ -1,0 +1,120 @@
+namespace engine_library
+
+test "canonical collection, native origin order and rollback" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("engine-db")?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("collection ' α.db")?
+        let db = create(path)?
+        assert query_json(db, "SELECT schemaVersionMajor AS version FROM Information;")? == "[{\"version\":3}]"
+        let local = insert_track(db, "../Music/one.mp3", "one.mp3", .Some("O'Brien; SELECT '♫'"))?
+        let imported = insert_track(db, "../Music/two.mp3", "two.mp3", .None)?
+        transaction(db, "UPDATE Track SET originTrackId=905,originDatabaseUuid='other' WHERE id=${imported};")?
+        let alpha = create_playlist(db, "Alpha", 0)?
+        let beta = create_playlist(db, "Beta", 0)?
+        assert playlists(db, 0)?[0].id == alpha
+        assert playlists(db, 0)?[1].id == beta
+        reorder_playlists(db, 0, [beta, alpha].to_vec())?
+        assert playlists(db, 0)?[0].id == beta
+        assert try { reorder_playlists(db, 0, [alpha, alpha].to_vec())?; false }
+            catch { Error.Sqlite { .. } => true, error => fail error }
+        assert playlists(db, 0)?[0].id == beta
+
+        add_membership(db, alpha, local)?
+        add_membership(db, alpha, imported)?
+        add_membership(db, alpha, imported)?
+        let before = memberships(db, alpha)?
+        assert before.len() == 2
+        assert before[0].local_track_id == .Some(local)
+        assert before[1].origin_track_id == .Some(905)
+        assert before[1].origin_database_uuid == .Some("other")
+        assert before[1].local_track_id == .Some(imported)
+        reorder_memberships(db, alpha, [before[1].id, before[0].id].to_vec())?
+        assert memberships(db, alpha)?[0].local_track_id == .Some(imported)
+        remove_membership(db, alpha, before[1].id)?
+        assert memberships(db, alpha)?[0].local_track_id == .Some(local)
+        assert try { transaction(db, "UPDATE Track SET title='changed'; INSERT INTO Track(path) VALUES('../Music/one.mp3');")?; false }
+            catch { Error.Sqlite { .. } => true, error => fail error }
+        assert track_json(db, local)?.contains("O'Brien; SELECT '♫'")
+        assert track_json(db, imported)?.contains("\"title\":null")
+        let read_only = open(path, false)?
+        assert try { insert_track(read_only, "x", "x", .None)?; false }
+            catch { Error.Invalid { .. } => true, error => fail error }
+        assert try { create(path)?; false }
+            catch { Error.Collision { .. } => true, error => fail error }
+        assert !std.sys.Fs.exists(temp.join("missing.db")?)?
+        assert try { open(temp.join("missing.db")?, true)?; false }
+            catch { std.sys.IoError { kind: .NotFound, .. } => true, error => fail error }
+        assert !std.sys.Fs.exists(temp.join("missing.db")?)?
+    }
+}
+
+test "online backup includes committed WAL and preserves opaque blob nullability" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("engine-backup")?
+        defer std.r#test.TempDir.close(move temp)?
+        let source = temp.join("source.db")?
+        let dest = temp.join("copy.db")?
+        let db = create(source)?
+        let track = insert_track(db, "one.mp3", "one.mp3", .None)?
+        set_performance(db, track, .QuickCues, .Some([0u8, 255, 13].to_vec()))?
+        set_performance(db, track, .BeatData, .Some(Vec<u8>.new()))?
+        let cmd = std.sys.command("sqlite3")
+        cmd.args = ["-noinit", "-batch", "-bail", source.clone()].to_vec()
+        cmd.timeout_ns = 20000000000
+        let live = std.sys.spawn_stdin(cmd)?
+        defer std.sys.PipeChild.abort(move live)
+        let statements = "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; UPDATE Track SET title='wal only';\n"
+        std.sys.PipeChild.write_all(mut live, std.bytes.of_str(statements)[..])?
+        let output = std.bytes.Bytes.new()
+        let _ = std.sys.PipeChild.read_within(mut live, mut output, 2000000000)?
+        // A subsequent query establishes that the WAL writer has committed before backup.
+        std.sys.PipeChild.write_all(mut live, std.bytes.of_str("SELECT title FROM Track;\n")[..])?
+        let row = std.bytes.Bytes.new()
+        let _ = std.sys.PipeChild.read_within(mut live, mut row, 2000000000)?
+        assert std.text.from_utf8_lossy(row.view_of()).contains("wal only")
+        assert std.sys.Fs.lstat("${source}-wal")?.len > 32
+        snapshot(db, dest)?
+        assert try { snapshot(db, dest)?; false }
+            catch { Error.Collision { .. } => true, error => fail error }
+        let copy = open(dest, false)?
+        assert track_json(copy, track)?.contains("wal only")
+        let record = performance_json(copy, track)?
+        assert record.contains("\"beatData\":\"\"")
+        assert record.contains("\"quickCues\":\"00FF0D\"")
+        assert record.contains("\"loops\":null")
+    }
+}
+
+test "clear file metadata refresh contains paths and preserves source audio" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("engine-media")?
+        defer std.r#test.TempDir.close(move temp)?
+        let directory = temp.join("Database2")?
+        let music = temp.join("Music")?
+        std.sys.Fs.create_dir(directory)?
+        std.sys.Fs.create_dir(music)?
+        let file = std.path.join(music, "it's a tone.flac")
+        let cmd = std.sys.command("ffmpeg")
+        cmd.args = ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=432:duration=0.25",
+            "-metadata", "title=Test tone", "-c:a", "flac", file.clone()].to_vec()
+        cmd.timeout_ns = 15000000000
+        let generated = std.sys.run_bytes(cmd, 4096)?
+        assert generated.status is .Code { code: 0 }
+        let db = create(std.path.join(directory, "m.db"))?
+        let id = insert_track(db, "../Music/it's a tone.flac", "old", .None)?
+        transaction(db, "UPDATE Track SET artist='previous',rating=4;")?
+        let original = std.sys.Fs.read(file)?
+        refresh_metadata(db, id, music, .Milliseconds, audio_metadata.Tools {}, audio_metadata.CancellationToken {})?
+        let record = track_json(db, id)?
+        assert record.contains("\"title\":\"Test tone\"")
+        assert record.contains("\"artist\":\"previous\"")
+        assert record.contains("\"rating\":4")
+        assert record.contains("\"length\":250")
+        assert std.sys.Fs.read(file)? == original
+        assert try { resolve_media(db, directory, "../Music/it's a tone.flac")?; false }
+            catch { Error.Invalid { .. } => true, error => fail error }
+        assert try { resolve_media(db, music, "https://example.com/a.flac")?; false }
+            catch { Error.Invalid { .. } => true, error => fail error }
+    }
+}

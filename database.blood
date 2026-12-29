@@ -1,0 +1,114 @@
+namespace engine_library
+
+@derive(std.Show)
+pub enum Error {
+    Invalid { message: str }
+    Sqlite { message: str }
+    Collision { path: str }
+    Cleanup { path: str, published: bool, operation: str, cleanup: str }
+}
+
+pub struct Database {
+    priv path: str
+    priv sqlite: str
+    priv writable: bool
+}
+
+// Opening checks the native core schema and never creates or migrates a database.
+pub fn open(path: str, writable: bool, sqlite: str = "sqlite3") -> Database
+    needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError, std.json.Bad } {
+    let db = open_database(path, writable, sqlite)?
+    let _ = query_json(db, "SELECT id, uuid FROM Information LIMIT 0;")?
+    let _ = query_json(db, "SELECT id, path, originTrackId, originDatabaseUuid FROM Track LIMIT 0;")?
+    let _ = query_json(db, "SELECT id, title, parentListId FROM Playlist LIMIT 0;")?
+    let _ = query_json(db, "SELECT id, listId, trackId, databaseUuid, nextEntityId, membershipReference FROM PlaylistEntity LIMIT 0;")?
+    move db
+}
+
+// Open an existing SQLite side database, such as a collection's hm.db.
+pub fn open_database(path: str, writable: bool, sqlite: str = "sqlite3") -> Database
+    needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError, std.json.Bad } {
+    let db = existing(path, writable, sqlite)?
+    let _ = query_json(db, "SELECT name FROM sqlite_schema LIMIT 0;")?
+    move db
+}
+
+priv fn existing(path: str, writable: bool, sqlite: str) -> Database
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if path.is_empty() || std.sys.Fs.lstat(path)?.kind != .File {
+        fail Error.Invalid { message: "expected an existing regular database file" }
+    }
+    Database { path: std.sys.Fs.resolve(path)?, sqlite: sqlite.clone(), writable }
+}
+
+pub fn Database.path(db: Database) -> str { db.path.clone() }
+
+// Caller-authored SQL, exactly one result set. Use hex() for BLOB columns.
+pub fn query_json(db: Database, sql: str) -> str
+    needs { std.sys.Process } fails { Error, std.sys.IoError, std.json.Bad } {
+    let output = sqlite_run(db.sqlite, db.path, "", true, true, true, sql)?
+    let text = output.trim()
+    if text.is_empty() { return "[]" }
+    let _ = std.json.decode_value_bytes(std.bytes.of_str(text)[..], 64)?
+    text.clone()
+}
+
+// Caller-authored DML only. Do not pass transaction control, PRAGMAs, or dot commands.
+pub fn transaction(db: Database, sql: str)
+    needs { std.sys.Process } fails { Error, std.sys.IoError } {
+    let _ = write_sql(db, sql, "")?
+}
+
+priv fn write_sql(db: Database, sql: str, result: str) -> str
+    needs { std.sys.Process } fails { Error, std.sys.IoError } {
+    if !db.writable { fail Error.Invalid { message: "database is read-only" } }
+    sqlite_run(db.sqlite, db.path, "", false, true, true,
+        "PRAGMA foreign_keys=ON; BEGIN IMMEDIATE;\n${sql}\nCOMMIT;\n${result}")?
+}
+
+priv fn sqlite_run(sqlite: str, path: str, dir: str, readonly: bool, must_exist: bool, safe: bool, input: str)
+    -> str needs { std.sys.Process } fails { Error, std.sys.IoError } {
+    let cmd = std.sys.command(sqlite)
+    cmd.cwd = dir.clone()
+    cmd.timeout_ns = 120000000000
+    cmd.args = ["-noinit", "-batch", "-bail", "-json", "-cmd", ".timeout 5000"].to_vec()
+    if safe { cmd.args.push("-safe") }
+    if must_exist { cmd.args.push("-ifexists"); cmd.args.push("-nofollow") }
+    if readonly { cmd.args.push("-readonly") }
+    cmd.args.push("--")
+    cmd.args.push(path.clone())
+    let child = std.sys.spawn_stdin(cmd)?
+    try { std.sys.PipeChild.write_all(mut child, std.bytes.of_str("${input}\n")[..])? } catch {
+        std.sys.IoError { kind, path: error_path } => {
+            std.sys.PipeChild.abort(move child)
+            fail std.sys.io(kind, error_path)
+        },
+    }
+    let output = std.sys.PipeChild.close(move child)?
+    if !(output.status is .Code { code: 0 }) {
+        fail Error.Sqlite { message: output.stderr.clone() }
+    }
+    output.stdout.clone()
+}
+
+pub fn sql_text(value: str) -> str { "CAST(${sql_blob(std.bytes.of_str(value)[..])} AS TEXT)" }
+
+pub fn sql_blob(value: [u8]) -> str { "X'${std.enc.hex_str(value)}'" }
+
+priv fn guard(condition: str) -> str {
+    "INSERT INTO temp.engine_check (ok) SELECT (${condition});"
+}
+
+priv fn guard_table() -> str {
+    "CREATE TEMP TABLE engine_check (ok INTEGER NOT NULL CHECK(ok = 1));"
+}
+
+priv fn new_id(db: Database, sql: str) -> i64
+    needs { std.sys.Process } fails { Error, std.sys.IoError, std.json.Bad } {
+    let json = write_sql(db, sql, "SELECT last_insert_rowid() AS id;")?
+    let rows = std.json.decode<Vec<RowId>>(json)?
+    rows[0].id
+}
+
+@derive(std.Json, Copy)
+priv struct RowId { id: i64 }

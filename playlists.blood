@@ -1,0 +1,143 @@
+namespace engine_library
+
+@derive(std.Json)
+pub struct Playlist {
+    pub id: i64
+    pub title: Option<str>
+    pub parent_id: i64
+    pub next_id: Option<i64>
+}
+
+@derive(std.Json)
+pub struct Membership {
+    pub id: i64
+    pub playlist_id: i64
+    pub origin_track_id: Option<i64>
+    pub origin_database_uuid: Option<str>
+    pub local_track_id: Option<i64>
+    pub next_id: Option<i64>
+    pub membership_reference: Option<i64>
+}
+
+pub fn playlists(db: Database, parent_id: i64) -> Vec<Playlist>
+    needs { std.sys.Process } fails { Error, std.sys.IoError, std.json.Bad } {
+    let columns = query_json(db, "SELECT name FROM pragma_table_info('Playlist') WHERE lower(name)='nextlistid';")?
+    let link = if columns == "[]" { "NULL" } else { "nextListId" }
+    let rows = query_json(db, "SELECT id,title,COALESCE(parentListId,0) AS parent_id,
+        ${link} AS next_id FROM Playlist WHERE COALESCE(parentListId,0)=${parent_id} ORDER BY id;")?
+    let decoded = std.json.decode<Vec<Playlist>>(rows)?
+    let order = order_links(decoded, |row| row.id, |row| row.next_id)?
+    let result = Vec<Playlist>.new()
+    for index in order { result.push(decoded[index].clone()) }
+    move result
+}
+
+pub fn memberships(db: Database, playlist_id: i64) -> Vec<Membership>
+    needs { std.sys.Process } fails { Error, std.sys.IoError, std.json.Bad } {
+    let rows = query_json(db, "SELECT p.id,p.listId AS playlist_id,p.trackId AS origin_track_id,
+        p.databaseUuid AS origin_database_uuid,t.id AS local_track_id,p.nextEntityId AS next_id,
+        p.membershipReference AS membership_reference
+        FROM PlaylistEntity p LEFT JOIN Track t
+            ON t.originTrackId=p.trackId AND t.originDatabaseUuid=p.databaseUuid
+        WHERE p.listId=${playlist_id} ORDER BY p.id;")?
+    let decoded = std.json.decode<Vec<Membership>>(rows)?
+    let order = order_links(decoded, |row| row.id, |row| row.next_id)?
+    let result = Vec<Membership>.new()
+    for index in order { result.push(decoded[index].clone()) }
+    move result
+}
+
+priv fn order_links<T>(rows: Vec<T>, id_of: |T| -> i64, next_of: |T| -> Option<i64>) -> Vec<u64>
+    from { id_of, next_of } fails { Error } {
+    let index = Map<i64, u64>.new()
+    let referenced = Map<i64, bool>.new()
+    for i in 0..rows.len() {
+        let id = id_of(rows[i])
+        if id == 0 || index.contains(id) {
+            fail Error.Invalid { message: "duplicate or zero ID in playlist chain" }
+        }
+        index.insert(id, i)
+        if next_of(rows[i]) is .Some(next) && next != 0 { referenced.insert(next, true) }
+    }
+    let seen = Map<i64, bool>.new()
+    let positions = Vec<u64>.new()
+    for i in 0..rows.len() {
+        let cursor = id_of(rows[i])
+        if referenced.contains(cursor) { continue }
+        while cursor != 0 && !seen.contains(cursor) {
+            let position = try { index.get(cursor)? } catch { std.NotFound => break }
+            positions.push(position)
+            seen.insert(cursor, true)
+            cursor = next_of(rows[position]).unwrap_or(0)
+        }
+    }
+    if positions.len() != rows.len() {
+        fail Error.Invalid { message: "cyclic playlist chain" }
+    }
+    move positions
+}
+
+pub fn create_playlist(db: Database, title: str, parent_id: i64) -> i64
+    needs { std.sys.Process } fails { Error, std.sys.IoError, std.json.Bad } {
+    if title.trim().is_empty() { fail Error.Invalid { message: "playlist title is empty" } }
+    let check = guard("${parent_id}=0 OR EXISTS(SELECT 1 FROM Playlist WHERE id=${parent_id})")
+    new_id(db, "${guard_table()} ${check}
+        INSERT INTO Playlist(title,parentListId,isPersisted,nextListId,lastEditTime,isExplicitlyExported)
+            VALUES(${sql_text(title)},${parent_id},1,NULL,strftime('%s'),0);
+        UPDATE Playlist SET nextListId=last_insert_rowid()
+            WHERE id=(SELECT id FROM Playlist WHERE COALESCE(parentListId,0)=${parent_id}
+                AND COALESCE(nextListId,0)=0 AND id<>last_insert_rowid() ORDER BY id DESC LIMIT 1);
+        UPDATE Playlist SET nextListId=0 WHERE id=last_insert_rowid();")?
+}
+
+pub fn reorder_playlists(db: Database, parent_id: i64, ids: Vec<i64>)
+    needs { std.sys.Process } fails { Error, std.sys.IoError } {
+    reorder(db, "Playlist", "nextListId", "COALESCE(parentListId,0)=${parent_id}", ids)?
+}
+
+// Reorder using native entity IDs, including entries that have no local track.
+pub fn reorder_memberships(db: Database, playlist_id: i64, ids: Vec<i64>)
+    needs { std.sys.Process } fails { Error, std.sys.IoError } {
+    reorder(db, "PlaylistEntity", "nextEntityId", "listId=${playlist_id}", ids)?
+}
+
+priv fn reorder(db: Database, table: str, link: str, filter: str, ids: Vec<i64>)
+    needs { std.sys.Process } fails { Error, std.sys.IoError } {
+    let json = sql_text(std.json.encode(ids))
+    let check = guard("(SELECT count(*) FROM temp.engine_order)=(SELECT count(*) FROM ${table} WHERE ${filter})
+        AND NOT EXISTS(SELECT 1 FROM temp.engine_order o WHERE NOT EXISTS(
+            SELECT 1 FROM ${table} WHERE ${filter} AND id=o.id))")
+    transaction(db, "${guard_table()}
+        CREATE TEMP TABLE engine_order(pos INTEGER PRIMARY KEY,id INTEGER NOT NULL UNIQUE);
+        INSERT INTO temp.engine_order SELECT key,value FROM json_each(${json});
+        ${check}
+        UPDATE ${table} SET ${link}=NULL WHERE ${filter};
+        UPDATE ${table} AS item SET ${link}=COALESCE((
+            SELECT following.id FROM temp.engine_order current
+            JOIN temp.engine_order following ON following.pos=current.pos+1
+            WHERE current.id=item.id),0) WHERE ${filter};")?
+}
+
+pub fn add_membership(db: Database, playlist_id: i64, track_id: i64)
+    needs { std.sys.Process } fails { Error, std.sys.IoError } {
+    let check = guard("EXISTS(SELECT 1 FROM Playlist WHERE id=${playlist_id}) AND
+        EXISTS(SELECT 1 FROM Track WHERE id=${track_id} AND originTrackId>0 AND originDatabaseUuid<>'')")
+    transaction(db, "${guard_table()} ${check}
+        INSERT INTO PlaylistEntity(listId,trackId,databaseUuid,nextEntityId,membershipReference)
+            SELECT ${playlist_id},originTrackId,originDatabaseUuid,0,0 FROM Track t WHERE t.id=${track_id}
+            AND NOT EXISTS(SELECT 1 FROM PlaylistEntity p WHERE p.listId=${playlist_id}
+                AND p.trackId=t.originTrackId AND p.databaseUuid=t.originDatabaseUuid);
+        UPDATE PlaylistEntity SET nextEntityId=last_insert_rowid()
+            WHERE changes()=1 AND id=(SELECT id FROM PlaylistEntity WHERE listId=${playlist_id}
+                AND COALESCE(nextEntityId,0)=0 AND id<>last_insert_rowid() ORDER BY id DESC LIMIT 1);")?
+}
+
+pub fn remove_membership(db: Database, playlist_id: i64, entity_id: i64)
+    needs { std.sys.Process } fails { Error, std.sys.IoError } {
+    let check = guard("EXISTS(SELECT 1 FROM PlaylistEntity WHERE id=${entity_id} AND listId=${playlist_id})")
+    transaction(db, "${guard_table()} ${check}
+        UPDATE PlaylistEntity SET nextEntityId=COALESCE(
+            (SELECT nextEntityId FROM PlaylistEntity WHERE id=${entity_id}),0)
+            WHERE listId=${playlist_id} AND nextEntityId=${entity_id} AND id<>${entity_id};
+        DELETE FROM PlaylistEntity WHERE id=${entity_id} AND listId=${playlist_id};")?
+}

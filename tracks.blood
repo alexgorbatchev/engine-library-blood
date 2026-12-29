@@ -1,0 +1,120 @@
+namespace engine_library
+
+pub fn tracks_json(db: Database) -> str
+    needs { std.sys.Process } fails { Error, std.sys.IoError, std.json.Bad } {
+    query_json(db, "SELECT * FROM Track ORDER BY id;")?
+}
+
+pub fn track_json(db: Database, id: i64) -> str
+    needs { std.sys.Process } fails { Error, std.sys.IoError, std.json.Bad } {
+    query_json(db, "SELECT * FROM Track WHERE id=${id};")?
+}
+
+pub fn performance_json(db: Database, track_id: i64) -> str
+    needs { std.sys.Process } fails { Error, std.sys.IoError, std.json.Bad } {
+    query_json(db, "SELECT trackId, thirdPartySourceId, activeOnLoadLoops,
+        CASE WHEN trackData IS NOT NULL THEN hex(trackData) END AS trackData,
+        CASE WHEN overviewWaveFormData IS NOT NULL THEN hex(overviewWaveFormData) END AS overviewWaveFormData,
+        CASE WHEN beatData IS NOT NULL THEN hex(beatData) END AS beatData,
+        CASE WHEN quickCues IS NOT NULL THEN hex(quickCues) END AS quickCues,
+        CASE WHEN loops IS NOT NULL THEN hex(loops) END AS loops
+        FROM PerformanceData WHERE trackId=${track_id};")?
+}
+
+@derive(Copy)
+pub enum DurationUnit { Milliseconds, Seconds }
+
+// Resolve Engine's paths relative to Database2. The caller supplies the allowed media root.
+pub fn resolve_media(db: Database, allowed_root: str, stored: str) -> str
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if stored.is_empty() { fail Error.Invalid { message: "empty track path" } }
+    let clean = std.text.replace(stored, "\\", "/")
+    if clean.starts_with("//") || clean.contains(":") {
+        fail Error.Invalid { message: "expected a local POSIX file path" }
+    }
+    let dir = try { std.path.parent(db.path)? } catch { std.NotFound => "." }
+    let operand = if clean.starts_with("/") { clean.clone() } else { std.path.join(dir, clean) }
+    let resolved = std.sys.Fs.resolve(operand)?
+    let root = std.sys.Fs.resolve(allowed_root)?
+    let prefix = if root.ends_with("/") { root.clone() } else { "${root}/" }
+    if !resolved.starts_with(prefix) || std.sys.Fs.lstat(resolved)?.kind != .File {
+        fail Error.Invalid { message: "track path must resolve to a regular file under the allowed media root" }
+    }
+    move resolved
+}
+
+// Refresh available tags from an authorized local audio file; absent tags remain unchanged.
+pub fn refresh_metadata(db: Database, id: i64, allowed_root: str, unit: DurationUnit,
+    tools: audio_metadata.Tools, token: audio_metadata.CancellationToken)
+    needs { std.sys.Fs, std.sys.Process }
+    fails { Error, std.sys.IoError, std.json.Bad, audio_metadata.Error } {
+    if !db.writable { fail Error.Invalid { message: "database is read-only" } }
+    let json = query_json(db, "SELECT path FROM Track WHERE id=${id};")?
+    let rows = std.json.decode<Vec<TrackPath>>(json)?
+    if rows.is_empty() { fail Error.Invalid { message: "track is missing" } }
+    let .Some(stored) = rows[0].path else { fail Error.Invalid { message: "track has no local path" } }
+    let file = resolve_media(db, allowed_root, stored)?
+    let lower = std.text.lower(file)
+    if !(lower.ends_with(".mp3") || lower.ends_with(".wav") || lower.ends_with(".flac")
+        || lower.ends_with(".ogg") || lower.ends_with(".opus") || lower.ends_with(".aiff")) {
+        fail Error.Invalid { message: "expected MP3, WAV, FLAC, Ogg, Opus or AIFF" }
+    }
+    let info = audio_metadata.inspect(tools, file, token)?
+    let scale = match unit { .Milliseconds => 1000.0, .Seconds => 1.0 }
+    let duration = info.duration_seconds * scale
+    if duration >= 9.0e18 { fail Error.Invalid { message: "audio duration is out of range" } }
+    let size = std.sys.Fs.lstat(file)?.len
+    if size > 9223372036854775807 { fail Error.Invalid { message: "audio size is out of range" } }
+    let stored_path = sql_text(stored)
+    let unchanged = guard("EXISTS(SELECT 1 FROM Track WHERE id=${id} AND path=${stored_path})")
+    audio_metadata.check_cancel(token)?
+    transaction(db, "${guard_table()} ${unchanged}
+        UPDATE Track SET title=COALESCE(NULLIF(${sql_text(info.title)},''),title),
+            artist=COALESCE(NULLIF(${sql_text(info.artist)},''),artist),
+            album=COALESCE(NULLIF(${sql_text(info.album)},''),album),
+            genre=COALESCE(NULLIF(${sql_text(info.genre)},''),genre),
+            comment=COALESCE(NULLIF(${sql_text(info.comment)},''),comment),
+            label=COALESCE(NULLIF(${sql_text(info.label)},''),label),
+            composer=COALESCE(NULLIF(${sql_text(info.composer)},''),composer),
+            remixer=COALESCE(NULLIF(${sql_text(info.remixer)},''),remixer),
+            length=COALESCE(NULLIF(${duration.to_i64()},0),length),
+            bitrate=COALESCE(NULLIF(${info.bit_rate_kbps},0),bitrate),
+            fileBytes=${size}, filename=${sql_text(info.filename)}
+        WHERE id=${id};")?
+}
+
+@derive(std.Json)
+priv struct TrackPath { path: Option<str> }
+
+// Allocate a native local ID and origin, and initialize the performance row.
+pub fn insert_track(db: Database, stored_path: str, filename: str, title: Option<str>) -> i64
+    needs { std.sys.Process } fails { Error, std.sys.IoError, std.json.Bad } {
+    if stored_path.is_empty() || filename.is_empty() {
+        fail Error.Invalid { message: "track path and filename are required" }
+    }
+    let value = if title is .Some(name) { sql_text(name) } else { "NULL" }
+    let check = guard("(SELECT count(*) FROM Information WHERE uuid IS NOT NULL AND uuid<>'')=1")
+    new_id(db, "${guard_table()} ${check}
+        INSERT INTO Track(path,filename,title,originDatabaseUuid,dateAdded)
+            SELECT ${sql_text(stored_path)},${sql_text(filename)},${value},uuid,strftime('%s') FROM Information WHERE uuid<>'';
+        UPDATE Track SET originTrackId=id WHERE id=last_insert_rowid() AND COALESCE(originTrackId,0)=0;
+        INSERT INTO PerformanceData(trackId) SELECT id FROM Track WHERE id=last_insert_rowid()
+            AND NOT EXISTS(SELECT 1 FROM PerformanceData WHERE trackId=Track.id);")?
+}
+
+@derive(Copy)
+pub enum PerformanceField { TrackData, Overview, BeatData, QuickCues, Loops }
+
+// Replace one opaque field while preserving unrelated cache data and NULL versus empty blobs.
+pub fn set_performance(db: Database, track_id: i64, field: PerformanceField, value: Option<Vec<u8>>)
+    needs { std.sys.Process } fails { Error, std.sys.IoError } {
+    let column = match field {
+        .TrackData => "trackData", .Overview => "overviewWaveFormData", .BeatData => "beatData",
+        .QuickCues => "quickCues", .Loops => "loops",
+    }
+    let raw = if value is .Some(bytes) { sql_blob(bytes[..]) } else { "NULL" }
+    let check = guard("EXISTS(SELECT 1 FROM Track WHERE id=${track_id})")
+    transaction(db, "${guard_table()} ${check}
+        INSERT INTO PerformanceData(trackId,${column}) VALUES(${track_id},${raw})
+        ON CONFLICT(trackId) DO UPDATE SET ${column}=excluded.${column};")?
+}
