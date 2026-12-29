@@ -8,7 +8,7 @@ Use Blood 0.0.25, SQLite CLI 3.53.4 or a compatible build exposing `-noinit`, `-
 
 ## Installation
 
-Add the following dependency and grants to the consumer's `package.blood`. The example uses the verified immutable implementation commit. If the consumer already depends on `audio_metadata` directly, root the audio grants there instead.
+Add the following dependency and grants to the consumer's `package.blood`. The example pins the verified revision with the collection snapshot and restore APIs. If the consumer already depends on `audio_metadata` directly, root the audio grants there instead.
 
 ```blood
 Package {
@@ -18,7 +18,7 @@ Package {
     deps: [
         Dep { name: "engine_library", source: .Git {
             url: "https://github.com/alexgorbatchev/engine-library-blood.git",
-            rev: "7768d42968abb3131661845c77e025e2c3f51c91",
+            rev: "0f1ec5f6778ae0f8d1659f07ac64298aa9354739",
         }, caps: [.Fs, .Process, .Random, .Env, .Clock] },
     ]
     grants: [
