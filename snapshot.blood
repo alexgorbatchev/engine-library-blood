@@ -31,12 +31,7 @@ pub fn snapshot(db: Database, destination: str)
     let stage = stage_directory(destination)?
     let published = false
     try {
-        let _ = sqlite_run(db.sqlite, db.path, stage, true, true, false, ".backup database\n")?
-        let file = std.path.join(stage, "database")
-        let copy = existing(file, false, db.sqlite)?
-        if query_json(copy, "PRAGMA quick_check;")?.trim() != "[{\"quick_check\":\"ok\"}]" {
-            fail Error.Invalid { message: "snapshot failed SQLite quick_check" }
-        }
+        let file = backup_image(db, stage)?
         publish(file, destination)?
         published = true
     } catch {
@@ -46,6 +41,18 @@ pub fn snapshot(db: Database, destination: str)
         },
     }
     clean_stage(stage, published, "creating snapshot")?
+}
+
+// The shell only sees a fixed relative filename for the backup image.
+priv fn backup_image(db: Database, directory: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError, std.json.Bad } {
+    let _ = sqlite_run(db.sqlite, db.path, directory, true, true, false, ".backup database\n")?
+    let file = std.path.join(directory, "database")
+    let copy = existing(file, false, db.sqlite)?
+    if query_json(copy, "PRAGMA quick_check;")?.trim() != "[{\"quick_check\":\"ok\"}]" {
+        fail Error.Invalid { message: "invalid SQLite backup of ${db.path}" }
+    }
+    move file
 }
 
 priv fn random_id() -> str needs { std.sys.Random } fails { Error } {
@@ -60,7 +67,12 @@ priv fn stage_directory(destination: str) -> str
     if destination.is_empty() { fail Error.Invalid { message: "destination is empty" } }
     if std.sys.Fs.exists(destination)? { fail Error.Collision { path: destination.clone() } }
     let parent = try { std.path.parent(destination)? } catch { std.NotFound => "." }
-    let stage = std.sys.Fs.resolve(std.path.join(parent, ".engine-library-${random_id()?}"))?
+    new_stage(parent)?
+}
+
+priv fn new_stage(parent: str) -> str
+    needs { std.sys.Fs, std.sys.Random } fails { Error, std.sys.IoError } {
+    let stage = std.path.join(std.sys.Fs.resolve(parent)?, ".engine-library-${random_id()?}")
     std.sys.Fs.create_dir_mode(stage, 0o700)?
     move stage
 }
@@ -69,10 +81,7 @@ priv fn publish(file: str, destination: str)
     needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
     // POSIX link refuses any occupied exact destination, including a directory or symlink.
     let operand = if destination.starts_with("/") { destination.clone() } else { "./${destination}" }
-    let fd = std.sys.Fs.open(file, .Read)?
-    defer std.sys.Fs.close_quiet(move fd)
-    std.sys.set_file_mode(fd, 0o600)?
-    std.sys.Fs.sync(fd, .Stable)?
+    sync_private_file(file)?
     let cmd = std.sys.command("link")
     cmd.args = [file.clone(), move operand].to_vec()
     cmd.timeout_ns = 10000000000
@@ -81,6 +90,13 @@ priv fn publish(file: str, destination: str)
         if std.sys.Fs.exists(destination)? { fail Error.Collision { path: destination.clone() } }
         fail Error.Invalid { message: std.text.from_utf8_lossy(output.stderr[..]) }
     }
+}
+
+priv fn sync_private_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 0o600)?
+    std.sys.Fs.sync(fd, .Stable)?
 }
 
 priv fn clean_stage(path: str, published: bool, operation: str)

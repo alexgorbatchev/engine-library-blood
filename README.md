@@ -49,12 +49,25 @@ let tracks = engine_library.tracks_json(db)?
 | `resolve_media`, `refresh_metadata` | Resolve paths relative to the database, with containment under a caller-supplied root. Refresh from a caller-authorized local MP3, WAV, FLAC, Ogg, Opus or AIFF, preserving absent tags and source audio bytes. The caller supplies the duration unit. |
 | `performance_json`, `set_performance` | Read native performance columns as nullable hex and update one caller-supplied opaque BLOB field without altering adjacent fields. |
 | `snapshot` | Use SQLite's online backup for a single database and verify it before publishing to a previously absent path. Use this operation to restore a snapshot to a new location. |
+| `restore(source, destination)` | Restore a verified SQLite image into an existing writable database through SQLite's backup API. Pass handles from `open` or `open_database`. |
+| `snapshot_library(library, output, sqlite="sqlite3")` | Publish a complete snapshot under a new `backup_*` directory within an existing output directory. Captures immediate `Database2/*.db` and root `*.db` files, plus regular files under `Artwork`. Returns the snapshot path. |
+| `restore_library(snapshot_path, library, sqlite="sqlite3")` | Restore the `Database2`, `Root`, and `Artwork` sections into an existing library directory. Creates missing files and section directories. Files absent from the snapshot are left in place. |
 | `query_json`, `transaction`, `sql_text`, `sql_blob` | Compose trusted SQL for native artwork, smartlists, history, and interchange. Queries accept one result set and use read-only connections. Transactions accept DML and run as one SQLite immediate transaction; keep transaction control, PRAGMAs and shell commands out of the input. Encode caller-controlled text and blobs through the provided helpers. |
 
-The library does not interpret opaque performance blobs, coordinate a multi-database restore, replace existing databases, or implement Engine CLI Desktop protection and undo. Callers must coordinate application-level review and mutations. The SQLite CLI adapter captures query output in memory. Metadata refresh is a local probe and database update. Application and device validation require separate fixtures.
+The library leaves performance blobs opaque. The SQLite CLI adapter captures query output in memory. Metadata refresh is a local probe and database update. Application and device validation require separate fixtures.
+
+## Collection restore and recovery
+
+Hold exclusive write access for the restore, including file and directory changes, and use a caller-owned snapshot output directory. Each database snapshot includes committed WAL pages as of its own backup. Quiesce collection writers for a consistent point across databases and artwork. This library covers the standard Engine collection sections. Engine CLI companion state, Desktop protection, and application undo remain the caller's responsibility.
+
+Restore stages and checks the incoming files and previous destination images before applying the first replacement. Existing databases must be readable SQLite files. Resolve pending rollback journals before running the operation. Restore refuses symlink files, hard-linked destinations, and unexpected SQLite sidecars. A database with a different page size from an existing WAL destination may require a separate offline migration.
+
+Each existing database is restored in a SQLite transaction. A collection restore publishes files individually. On a write error, `RestoreError.Interrupted` gives the completed destinations in order, the destination whose write was attempted, the pending destinations, and a private recovery directory. Inspect the failed destination before retrying or rolling back, since a process error can occur after a commit. Pending files retain their contents. A section directory created during the attempted write can remain.
+
+The recovery directory uses numbered slots in `completed`, `failed`, `pending` order starting at zero. Single-file restore puts those files directly in the recovery directory. Each slot has the prior image at `original/database` if the destination existed and the staged image at `incoming/database` until it is consumed by an artwork replacement. Use `restore` to put back an original database. For artwork, replace the file from its original image. A slot without an original represents a previously absent file. Delete the recovery directory after reconciliation. If writes finish and recovery image cleanup fails, `Error.Cleanup` reports the directory with `published: true`. Recovery reporting covers returned operation errors. Process crashes and power loss can interrupt the collection between publications.
 
 ## Verification
 
-`just check` runs frozen typechecking, lint, and native tests using synthetic SQLite databases and a generated FLAC. The tests exercise origin-aware ordering, uniqueness constraints and rollback, committed WAL snapshots, opaque blob nullability, path containment, and metadata refresh. No media or database binaries are distributed.
+`just check` runs frozen typechecking, lint, and native tests using synthetic SQLite databases and a generated FLAC. The tests exercise origin-aware ordering, uniqueness constraints and rollback, committed WAL snapshots and restores, damaged-source preflight, recovery after a locked destination, opaque blob nullability, path containment, and metadata refresh. No media or database binaries are distributed.
 
 MIT, with Alex Gorbatchev and Nate Randa attribution in [LICENSE](LICENSE).

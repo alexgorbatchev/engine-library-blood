@@ -1,0 +1,137 @@
+namespace engine_library
+
+test "existing restore includes committed WAL and retains the destination inode" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("engine-restore")?
+        defer std.r#test.TempDir.close(move temp)?
+        let source = create(temp.join("source ' α.db")?)?
+        let destination = create(temp.join("destination ' β.db")?)?
+        let id = insert_track(source, "one.mp3", "one.mp3", .Some("before WAL"))?
+        let _ = insert_track(destination, "old.mp3", "old.mp3", .Some("old contents"))?
+        let _ = sqlite_run("sqlite3", destination.path(), "", false, true, true, "PRAGMA journal_mode=WAL;")?
+        let before = std.sys.Fs.lstat(destination.path())?.file_id()
+        let live = sqlite_child(source.path())?
+        defer std.sys.PipeChild.abort(move live)
+        let output = child_statement(mut live,
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; UPDATE Track SET title='in WAL'; SELECT title FROM Track;")?
+        assert output.contains("in WAL")
+        assert std.sys.Fs.lstat("${source.path()}-wal")?.len > 32
+
+        restore(source, destination)?
+        assert std.sys.Fs.lstat(destination.path())?.file_id() == before
+        assert track_json(destination, id)?.contains("in WAL")
+        assert !tracks_json(destination)?.contains("old contents")
+        assert tracks_json(source)?.contains("in WAL")
+        assert query_json(destination, "PRAGMA journal_mode;")?.contains("wal")
+
+        let journal = "${destination.path()}-journal"
+        std.sys.Fs.write(journal, [1u8, 2, 3].to_vec())?
+        assert try { restore(source, destination)?; false }
+            catch { Error.Invalid { .. } => true, error => fail error }
+        assert std.sys.Fs.read(journal)? == [1u8, 2, 3].to_vec()
+        std.sys.Fs.remove(journal)?
+        assert track_json(destination, id)?.contains("in WAL")
+    }
+}
+
+test "collection snapshot restores native sections and refuses a damaged late source before writing" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("engine-collection-backup")?
+        defer std.r#test.TempDir.close(move temp)?
+        let library = temp.join("library")?
+        let destination = temp.join("restore")?
+        std.sys.Fs.create_dir(library)?
+        std.sys.Fs.create_dir(destination)?
+        std.sys.Fs.create_dir(std.path.join(library, "Database2"))?
+        std.sys.Fs.create_dir(std.path.join(library, "Artwork"))?
+        std.sys.Fs.create_dir(std.path.join(destination, "Database2"))?
+        let source = create(std.path.join(library, "Database2/m.db"))?
+        let target = create(std.path.join(destination, "Database2/m.db"))?
+        let _ = insert_track(source, "source.flac", "source.flac", .Some("incoming"))?
+        let old = insert_track(target, "target.flac", "target.flac", .Some("preserve me"))?
+        let _ = sqlite_run("sqlite3", std.path.join(library, "root.DB"), "", false, false, true,
+            "CREATE TABLE Side (id INTEGER); INSERT INTO Side VALUES (42);")?
+        std.sys.Fs.write(std.path.join(library, "Artwork/cache.png"), [5u8, 6, 7].to_vec())?
+        let snapshot_path = snapshot_library(library, temp.join(".")?)?
+        let broken = std.path.join(snapshot_path, "Root/zz-broken.db")
+        std.sys.Fs.write(broken, [0u8].to_vec())?
+        assert try { restore_library(snapshot_path, destination)?; false }
+            catch { Error.Invalid { .. } => true, error => fail error }
+        assert track_json(target, old)?.contains("preserve me")
+        assert !std.sys.Fs.exists(std.path.join(destination, "root.DB"))?
+        assert !std.sys.Fs.exists(std.path.join(destination, "Artwork"))?
+        std.sys.Fs.remove(broken)?
+
+        restore_library(snapshot_path, destination)?
+        assert tracks_json(target)?.contains("incoming")
+        let root = open_database(std.path.join(destination, "root.DB"), false)?
+        assert query_json(root, "SELECT id FROM Side;")? == "[{\"id\":42}]"
+        let artwork = std.path.join(destination, "Artwork/cache.png")
+        assert std.sys.Fs.read(artwork)? == [5u8, 6, 7].to_vec()
+        std.sys.Fs.write(artwork, [0u8].to_vec())?
+        restore_library(snapshot_path, destination)?
+        assert std.sys.Fs.read(artwork)? == [5u8, 6, 7].to_vec()
+    }
+}
+
+test "interrupted restore retains preimages and reports completed failed and pending paths" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("engine-restore-interrupted")?
+        defer std.r#test.TempDir.close(move temp)?
+        let library = temp.join("library")?
+        let destination = temp.join("destination")?
+        std.sys.Fs.create_dir(library)?
+        std.sys.Fs.create_dir(destination)?
+        for name in ["a.db", "b.db", "c.db"] {
+            let source = create(std.path.join(library, name))?
+            let target = create(std.path.join(destination, name))?
+            let _ = insert_track(source, "new.flac", "new.flac", .Some("new ${name}"))?
+            let _ = insert_track(target, "old.flac", "old.flac", .Some("old ${name}"))?
+        }
+        let snapshot_path = snapshot_library(library, temp.join(".")?)?
+        let first = std.path.join(destination, "a.db")
+        let second = std.path.join(destination, "b.db")
+        let third = std.path.join(destination, "c.db")
+        let writing = sqlite_child(second)?
+        defer std.sys.PipeChild.abort(move writing)
+        // A reserved writer allows the preimage backup to read but blocks SQLite's restore transaction.
+        let output = child_statement(mut writing, "BEGIN IMMEDIATE; SELECT 'held';")?
+        assert output.contains("held")
+        let recovery = try {
+            restore_library(snapshot_path, destination)?
+            ""
+        } catch {
+            RestoreError.Interrupted { completed, failed, pending, recovery_directory, message } => {
+                assert completed == [first.clone()].to_vec()
+                assert failed == second
+                assert pending == [third.clone()].to_vec()
+                assert message.lower().contains("busy") || message.lower().contains("locked")
+                move recovery_directory
+            },
+            error => fail error,
+        }
+        assert !recovery.is_empty()
+        assert tracks_json(open(first, false)?)?.contains("new a.db")
+        assert tracks_json(open(second, false)?)?.contains("old b.db")
+        assert tracks_json(open(third, false)?)?.contains("old c.db")
+        let original = open(std.path.join(recovery, "0/original/database"), false)?
+        assert tracks_json(original)?.contains("old a.db")
+        restore(original, open(first, true)?)?
+        assert tracks_json(open(first, false)?)?.contains("old a.db")
+    }
+}
+
+priv fn sqlite_child(path: str) -> std.sys.PipeChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("sqlite3")
+    cmd.args = ["-noinit", "-batch", "-bail", "-ifexists", "-nofollow", path.clone()].to_vec()
+    cmd.timeout_ns = 30000000000
+    std.sys.spawn_stdin(cmd)?
+}
+
+priv fn child_statement(mut child: std.sys.PipeChild, sql: str) -> str
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.PipeChild.write_all(mut child, std.bytes.of_str("${sql}\n")[..])?
+    let output = std.bytes.Bytes.new()
+    let _ = std.sys.PipeChild.read_within(mut child, mut output, 2000000000)?
+    std.text.from_utf8_lossy(output.view_of())
+}

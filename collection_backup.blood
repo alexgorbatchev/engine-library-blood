@@ -1,0 +1,314 @@
+namespace engine_library
+
+@derive(std.Show)
+pub enum RestoreError {
+    Interrupted {
+        completed: Vec<str>
+        failed: str
+        pending: Vec<str>
+        recovery_directory: str
+        message: str
+    }
+}
+
+priv struct BackupFile {
+    source: str
+    section: str
+    name: str
+    database: bool
+}
+
+priv struct RestoreFile {
+    destination: str
+    directory: str
+    slot: str
+    database: bool
+    existed: bool
+}
+
+// Restore an existing SQLite file in place. The recovery directory contains the
+// incoming image and the old committed destination if a write is interrupted.
+pub fn restore(source: Database, destination: Database)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { Error, RestoreError, std.sys.IoError, std.json.Bad } {
+    if !destination.writable || source.path == destination.path {
+        fail Error.Invalid { message: "restore requires a distinct writable destination" }
+    }
+    let directory = try { std.path.parent(destination.path)? } catch {
+        std.NotFound => fail Error.Invalid { message: "missing restore destination directory" },
+    }
+    let source_id = std.sys.Fs.lstat(source.path)?.file_id()
+    if source_id is .Some(_) && source_id == std.sys.Fs.lstat(destination.path)?.file_id() {
+        fail Error.Invalid { message: "restore source aliases the destination" }
+    }
+    let stage = new_stage(directory)?
+    let file = try {
+        prepare_restore(source.path, RestoreFile {
+            destination: destination.path.clone(), directory: directory.clone(),
+            slot: stage.clone(), database: true, existed: true,
+        }, destination.sqlite)?
+    } catch {
+        error => {
+            clean_stage(stage, false, "validating restore")?
+            fail error
+        },
+    }
+    apply_restore([file].to_vec(), stage, destination.sqlite)?
+}
+
+// Write a Go/Rust-compatible collection snapshot in a new directory under output.
+// Hold the collection steady across files when one logical point in time matters.
+pub fn snapshot_library(library: str, output: str, sqlite: str = "sqlite3") -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { Error, std.sys.IoError, std.json.Bad } {
+    let root = require_directory(library)?
+    let parent = require_directory(output)?
+    let files = backup_files(root, false)?
+    let destination = std.path.join(parent, "backup_${random_id()?}")
+    let stage = stage_directory(destination)?
+    let scratch = std.path.join(stage, ".incoming")
+    try {
+        std.sys.Fs.create_dir_mode(scratch, 0o700)?
+        for file in files {
+            let dir = std.path.join(stage, file.section)
+            ensure_directory(dir)?
+            let target = std.path.join(dir, file.name)
+            if info_at(target)? is .Some(_) { fail Error.Collision { path: target.clone() } }
+            stage_restore_file(file.source, scratch, file.database, sqlite)?
+            std.sys.Fs.rename(std.path.join(scratch, "database"), target)?
+        }
+        std.sys.Fs.remove_tree(scratch)?
+        if info_at(destination)? is .Some(_) { fail Error.Collision { path: destination.clone() } }
+        std.sys.Fs.rename(stage, destination)?
+    } catch {
+        error => {
+            clean_stage(stage, false, "creating collection snapshot")?
+            fail error
+        },
+    }
+    move destination
+}
+
+// Restore the standard Database2, Root and Artwork sections. The caller owns
+// write exclusion across the collection, including artwork and directory changes.
+pub fn restore_library(snapshot_path: str, library: str, sqlite: str = "sqlite3")
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { Error, RestoreError, std.sys.IoError, std.json.Bad } {
+    let source = require_directory(snapshot_path)?
+    let destination = require_directory(library)?
+    if source == destination || destination.starts_with(directory_prefix(source)) {
+        fail Error.Invalid { message: "restore destination must be outside the snapshot" }
+    }
+    let files = backup_files(source, true)?
+    let stage = new_stage(destination)?
+    let planned = Vec<RestoreFile>.new()
+    try {
+        let names = std.path.join(stage, "names")
+        std.sys.Fs.create_dir_mode(names, 0o700)?
+        for file in files {
+            let directory = library_section(destination, file.section)
+            if info_at(directory)? is .Some(info) {
+                if info.kind != .Dir {
+                    fail Error.Invalid { message: "not a restore directory: ${directory}" }
+                }
+            }
+            let target = std.path.join(directory, file.name)
+            let section_names = std.path.join(names, file.section)
+            ensure_directory(section_names)?
+            let spelling = std.path.join(section_names, file.name)
+            if info_at(spelling)? is .Some(_) { fail Error.Collision { path: target.clone() } }
+            std.sys.Fs.create_dir_mode(spelling, 0o700)?
+            // Slots keep the recovery images independent of destination spelling
+            // and of any SQLite sidecar filenames.
+            let slot = std.path.join(stage, "${planned.len()}")
+            std.sys.Fs.create_dir_mode(slot, 0o700)?
+            planned.push(prepare_restore(file.source, RestoreFile {
+                destination: target, directory, slot, database: file.database, existed: false,
+            }, sqlite)?)
+        }
+        std.sys.Fs.remove_tree(names)?
+    } catch {
+        error => {
+            clean_stage(stage, false, "validating collection restore")?
+            fail error
+        },
+    }
+    apply_restore(planned, stage, sqlite)?
+}
+
+priv fn backup_files(root: str, snapshot_layout: bool) -> Vec<BackupFile>
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let files = Vec<BackupFile>.new()
+    for section in ["Database2", "Root", "Artwork"] {
+        let database = section != "Artwork"
+        let directory = if snapshot_layout { std.path.join(root, section) } else { library_section(root, section) }
+        match info_at(directory)? {
+            .None => {},
+            .Some(info) => {
+                if info.kind != .Dir {
+                    fail Error.Invalid { message: "not a snapshot directory: ${directory}" }
+                }
+                let listing = std.sys.Fs.list_lossless(directory)?
+                if !listing.invalid.is_empty() {
+                    fail Error.Invalid { message: "non-UTF-8 filename in snapshot section: ${directory}" }
+                }
+                let entries = listing.entries.clone()
+                let names = Set<str>.new()
+                entries.sort_by(|left, right| left.name.cmp(right.name))
+                for entry in entries {
+                    if entry.kind == .Dir || (database && !entry.name.lower().ends_with(".db")) { continue }
+                    let source = std.path.join(directory, entry.name)
+                    if entry.kind != .File {
+                        fail Error.Invalid { message: "not a regular snapshot file: ${source}" }
+                    }
+                    let folded = entry.name.lower()
+                    if !names.insert(move folded) {
+                        fail Error.Invalid { message: "conflicting snapshot filename: ${source}" }
+                    }
+                    files.push(BackupFile { source, section: section.clone(), name: entry.name.clone(), database })
+                }
+            },
+        }
+    }
+    if files.is_empty() || !files[0].database {
+        fail Error.Invalid { message: "collection snapshot requires at least one database" }
+    }
+    move files
+}
+
+priv fn prepare_restore(source: str, move file: RestoreFile, sqlite: str) -> RestoreFile
+    needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError, std.json.Bad } {
+    let target = file.destination.clone()
+    let info = info_at(target)?
+    if file.existed && info is .None {
+        fail Error.Invalid { message: "missing restore destination: ${target}" }
+    }
+    if info is .Some(stat) {
+        if stat.kind != .File || stat.nlink > 1 {
+            fail Error.Invalid { message: "restore destination must be a regular, unaliased file: ${target}" }
+        }
+    }
+    file.existed = info is .Some(_)
+    let incoming = std.path.join(file.slot, "incoming")
+    std.sys.Fs.create_dir_mode(incoming, 0o700)?
+    stage_restore_file(source, incoming, file.database, sqlite)?
+    if file.database {
+        database_sidecars(target)?
+        // Journals beside an absent database do not belong to the new image.
+        if !file.existed && (info_at("${target}-wal")? is .Some(_) || info_at("${target}-shm")? is .Some(_)) {
+            fail Error.Invalid { message: "SQLite sidecars without destination database: ${target}" }
+        }
+    }
+    if file.existed {
+        let original = std.path.join(file.slot, "original")
+        std.sys.Fs.create_dir_mode(original, 0o700)?
+        stage_restore_file(target, original, file.database, sqlite)?
+    }
+    move file
+}
+
+priv fn stage_restore_file(source: str, directory: str, database: bool, sqlite: str)
+    needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError, std.json.Bad } {
+    if database {
+        database_sidecars(source)?
+        let db = existing(source, false, sqlite)?
+        // SQLite can back up an empty file as a new empty database.
+        if std.sys.Fs.lstat(source)?.len < 100 {
+            fail Error.Invalid { message: "invalid SQLite database: ${source}" }
+        }
+        sync_private_file(backup_image(db, directory)?)?
+    } else {
+        copy_private(source, std.path.join(directory, "database"))?
+    }
+}
+
+priv fn apply_restore(files: Vec<RestoreFile>, stage: str, sqlite: str)
+    needs { std.sys.Fs, std.sys.Process } fails { Error, RestoreError } {
+    let completed = Vec<str>.new()
+    for file in files {
+        try {
+            ensure_directory(file.directory)?
+            let incoming = std.path.join(file.slot, "incoming")
+            let image = std.path.join(incoming, "database")
+            if !file.existed {
+                publish(image, file.destination)?
+            } else if file.database {
+                database_sidecars(file.destination)?
+                let _ = sqlite_run(sqlite, file.destination, incoming, false, true, false, ".restore database\n")?
+            } else {
+                std.sys.Fs.rename(image, file.destination)?
+            }
+        } catch {
+            Error.Invalid { message } => fail interruption(files, completed, stage, message),
+            Error.Sqlite { message } => fail interruption(files, completed, stage, message),
+            Error.Collision { path } => fail interruption(files, completed, stage, "destination collision: ${path}"),
+            Error.Cleanup { path, cleanup, .. } => fail interruption(files, completed, stage, "${path}: ${cleanup}"),
+            std.sys.IoError { kind, path } => fail interruption(files, completed, stage, "${kind}: ${path}"),
+        }
+        completed.push(file.destination.clone())
+    }
+    clean_stage(stage, true, "removing completed restore recovery images")?
+}
+
+priv fn interruption(files: Vec<RestoreFile>, completed: Vec<str>, stage: str, message: str) -> RestoreError {
+    let pending = Vec<str>.new()
+    for index in (completed.len() + 1)..files.len() {
+        pending.push(files[index].destination.clone())
+    }
+    RestoreError.Interrupted {
+        completed: completed.clone(),
+        failed: files[completed.len()].destination.clone(),
+        pending: move pending,
+        recovery_directory: stage.clone(),
+        message: message.clone()
+    }
+}
+
+priv fn info_at(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { .Some(std.sys.Fs.lstat(path)?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        error => fail error,
+    }
+}
+
+priv fn database_sidecars(path: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if info_at("${path}-journal")? is .Some(_) {
+        fail Error.Invalid { message: "recover SQLite rollback journal before snapshot or restore: ${path}" }
+    }
+    for suffix in ["-wal", "-shm"] {
+        if info_at("${path}${suffix}")? is .Some(info) {
+            if info.kind != .File || info.nlink > 1 {
+                fail Error.Invalid { message: "invalid SQLite sidecar: ${path}${suffix}" }
+            }
+        }
+    }
+}
+
+priv fn require_directory(path: str) -> str needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if std.sys.Fs.lstat(path)?.kind != .Dir {
+        fail Error.Invalid { message: "not a collection directory: ${path}" }
+    }
+    std.sys.Fs.resolve(path)?
+}
+
+priv fn ensure_directory(path: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    match info_at(path)? {
+        .None => std.sys.Fs.create_dir_mode(path, 0o700)?,
+        .Some(info) => {
+            if info.kind != .Dir { fail Error.Invalid { message: "not a directory: ${path}" } }
+        },
+    }
+}
+
+priv fn library_section(root: str, section: str) -> str {
+    if section == "Root" { root.clone() } else { std.path.join(root, section) }
+}
+
+priv fn directory_prefix(path: str) -> str {
+    if path.ends_with("/") { path.clone() } else { "${path}/" }
+}
+
+priv fn copy_private(source: str, destination: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = std.sys.Fs.copy_file(source, destination)?
+    sync_private_file(destination)?
+}
