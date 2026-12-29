@@ -49,6 +49,35 @@ test "canonical collection, native origin order and rollback" {
     }
 }
 
+test "memberships resolve local UUID without track origin and keep foreign identities distinct" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("engine-membership")?
+        defer std.r#test.TempDir.close(move temp)?
+        let db = create(temp.join("collection.db")?)?
+        let playlist = create_playlist(db, "Mixed sources", 0)?
+        // Rust's creation schema permits tracks with NULL origin columns.
+        transaction(db, "DROP TRIGGER trigger_after_insert_Track_fix_origin;
+            INSERT INTO Track(id,path) VALUES(9,'local.mp3');
+            INSERT INTO Track(id,path,originTrackId,originDatabaseUuid)
+                VALUES(10,'imported.mp3',9,'foreign-source');
+            INSERT INTO PlaylistEntity(id,listId,trackId,databaseUuid,nextEntityId,membershipReference)
+                VALUES(101,${playlist},9,'unavailable-source',0,0),
+                    (102,${playlist},9,'foreign-source',103,0),
+                    (103,${playlist},9,(SELECT uuid FROM Information),101,0);")?
+
+        let members = memberships(db, playlist)?
+        assert members.len() == 3
+        assert members[0].id == 102
+        assert members[0].local_track_id == .Some(10)
+        assert members[1].id == 103
+        assert members[1].origin_track_id == .Some(9)
+        assert members[1].local_track_id == .Some(9)
+        assert members[2].id == 101
+        assert members[2].origin_database_uuid == .Some("unavailable-source")
+        assert members[2].local_track_id == .None
+    }
+}
+
 test "online backup includes committed WAL and preserves opaque blob nullability" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.with_prefix("engine-backup")?

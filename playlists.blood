@@ -34,11 +34,15 @@ pub fn playlists(db: Database, parent_id: i64) -> Vec<Playlist>
 
 pub fn memberships(db: Database, playlist_id: i64) -> Vec<Membership>
     needs { std.sys.Process } fails { Error, std.sys.IoError, std.json.Bad } {
+    // Rust also writes memberships using the collection UUID and local track ID.
     let rows = query_json(db, "SELECT p.id,p.listId AS playlist_id,p.trackId AS origin_track_id,
-        p.databaseUuid AS origin_database_uuid,t.id AS local_track_id,p.nextEntityId AS next_id,
+        p.databaseUuid AS origin_database_uuid,COALESCE(origin.id,local.id) AS local_track_id,
+        p.nextEntityId AS next_id,
         p.membershipReference AS membership_reference
-        FROM PlaylistEntity p LEFT JOIN Track t
-            ON t.originTrackId=p.trackId AND t.originDatabaseUuid=p.databaseUuid
+        FROM PlaylistEntity p
+        LEFT JOIN Track origin ON origin.originTrackId=p.trackId AND origin.originDatabaseUuid=p.databaseUuid
+        LEFT JOIN Track local ON local.id=p.trackId
+            AND p.databaseUuid=(SELECT NULLIF(uuid,'') FROM Information ORDER BY id LIMIT 1)
         WHERE p.listId=${playlist_id} ORDER BY p.id;")?
     let decoded = std.json.decode<Vec<Membership>>(rows)?
     let order = order_links(decoded, |row| row.id, |row| row.next_id)?
