@@ -4,7 +4,7 @@ Package {
     toolchain: "0.0.26"
     caps: [.Fs, .Process, .Random, .Env, .Clock]
     deps: [
-        Dep { name: "audio_metadata", source: .Git { url: "https://github.com/alexgorbatchev/audio-metadata-blood.git", rev: "5b65c7532146d2eed39d8742e3f7d3efa84a1529" }, caps: [.Process, .Fs, .Env, .Clock, .Random] },
+        Dep { name: "audio_metadata", source: .Git { url: "https://github.com/alexgorbatchev/audio-metadata-blood.git", rev: "b56a9eb366db1c42fcd331b76f1ec308bf0f142e" }, caps: [.Process, .Fs, .Env, .Clock, .Random] },
     ]
     grants: [
         Grant { via: ["audio_metadata", "cli_deps"], caps: [.Fs, .Env, .Process] },
