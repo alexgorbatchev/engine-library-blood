@@ -1,13 +1,13 @@
 Package {
     name: "engine_library"
     version: "0.1.0"
-    toolchain: "0.0.26"
+    toolchain: "0.0.28"
     caps: [.Fs, .Process, .Random, .Env, .Clock]
     deps: [
-        Dep { name: "audio_metadata", source: .Git { url: "https://github.com/alexgorbatchev/audio-metadata-blood.git", rev: "b27c99408bcd6bbe2e5dff81fba7921c9ba616c2" }, caps: [.Clock, .Env, .Fs, .Process, .Random] },
+        Dep { name: "audio_metadata", source: .Git { url: "https://github.com/alexgorbatchev/audio-metadata-blood.git", rev: "a02cb64bca4758f279c8e288181dd8f72e187c66" }, caps: [.Clock, .Env, .Fs, .Process, .Random] },
     ]
     grants: [
-        Grant { via: ["audio_metadata", "cli_deps"], caps: [.Fs, .Env, .Process] },
-        Grant { via: ["audio_metadata", "shazam"], caps: [.Process, .Fs, .Env, .Clock, .Random] },
+        Grant { via: ["audio_metadata", "cli_deps"], source: .Git { url: "https://github.com/alexgorbatchev/cli-deps-blood.git" }, caps: [.Fs, .Env, .Process], allow_ffi: true },
+        Grant { via: ["audio_metadata", "shazam"], source: .Git { url: "https://github.com/alexgorbatchev/shazam-blood.git" }, caps: [.Process, .Fs, .Env, .Clock, .Random] },
     ]
 }
