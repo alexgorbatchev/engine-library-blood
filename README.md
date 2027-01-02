@@ -4,7 +4,7 @@ Read and maintain standalone Engine DJ SQLite collections. This library ports th
 
 ## Requirements
 
-Use Blood 0.0.28, SQLite CLI 3.53.4 or a compatible build exposing `-noinit`, `-ifexists`, `-nofollow` and `-safe`, and the POSIX `link` utility. For metadata refresh, supply FFprobe in `audio_metadata.Tools`. The verified environment is macOS arm64. Set `sqlite` explicitly if the system version lacks these flags. SQLite receives input over a pipe with startup files disabled. Connections are per operation with a five-second busy timeout.
+Use Blood 0.0.30, SQLite CLI 3.53.4 or a compatible build exposing `-noinit`, `-ifexists`, `-nofollow` and `-safe`, and the POSIX `link` utility. For metadata refresh, supply FFprobe in `audio_metadata.Tools`. The verified environment is macOS arm64. Set `sqlite` explicitly if the system version lacks these flags. SQLite receives input over a pipe with startup files disabled. Connections are per operation with a five-second busy timeout.
 
 ## Installation
 
@@ -13,7 +13,7 @@ Add the following dependency and grants to the consumer's `package.blood`. The e
 ```blood
 Package {
     name: "collection_consumer"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     caps: [.Fs, .Process, .Random, .Env, .Clock]
     deps: [
         Dep { name: "engine_library", source: .Git {
