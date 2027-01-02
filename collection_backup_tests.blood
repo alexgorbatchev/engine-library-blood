@@ -123,7 +123,7 @@ test "interrupted restore retains preimages and reports completed failed and pen
 
 priv fn sqlite_child(path: str) -> std.sys.PipeChild needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command("sqlite3")
-    cmd.args = ["-noinit", "-batch", "-bail", "-ifexists", "-nofollow", path.clone()].to_vec()
+    cmd.args = ["-init", "/dev/null", "-batch", "-bail", "-nofollow", path.clone()].to_vec()
     cmd.timeout_ns = 30000000000
     std.sys.spawn_stdin(cmd)?
 }

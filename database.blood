@@ -71,9 +71,13 @@ priv fn sqlite_run(sqlite: str, path: str, dir: str, readonly: bool, must_exist:
     let cmd = std.sys.command(sqlite)
     cmd.cwd = dir.clone()
     cmd.timeout_ns = 120000000000
-    cmd.args = ["-noinit", "-batch", "-bail", "-json", "-cmd", ".timeout 5000"].to_vec()
+    // Suppress any ~/.sqliterc with -init /dev/null: -noinit is not a sqlite3
+    // command-line option, and a user rc file can change the output mode and
+    // corrupt the -json decode below. must_exist relies on -nofollow and the
+    // caller's existing() check instead of the nonexistent -ifexists flag.
+    cmd.args = ["-init", "/dev/null", "-batch", "-bail", "-json", "-cmd", ".timeout 5000"].to_vec()
     if safe { cmd.args.push("-safe") }
-    if must_exist { cmd.args.push("-ifexists"); cmd.args.push("-nofollow") }
+    if must_exist { cmd.args.push("-nofollow") }
     if readonly { cmd.args.push("-readonly") }
     cmd.args.push("--")
     cmd.args.push(path.clone())

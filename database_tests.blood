@@ -89,7 +89,7 @@ test "online backup includes committed WAL and preserves opaque blob nullability
         set_performance(db, track, .QuickCues, .Some([0u8, 255, 13].to_vec()))?
         set_performance(db, track, .BeatData, .Some(Vec<u8>.new()))?
         let cmd = std.sys.command("sqlite3")
-        cmd.args = ["-noinit", "-batch", "-bail", source.clone()].to_vec()
+        cmd.args = ["-init", "/dev/null", "-batch", "-bail", source.clone()].to_vec()
         cmd.timeout_ns = 20000000000
         let live = std.sys.spawn_stdin(cmd)?
         defer std.sys.PipeChild.abort(move live)
@@ -145,5 +145,27 @@ test "clear file metadata refresh contains paths and preserves source audio" {
             catch { Error.Invalid { .. } => true, error => fail error }
         assert try { resolve_media(db, music, "https://example.com/a.flac")?; false }
             catch { Error.Invalid { .. } => true, error => fail error }
+    }
+}
+
+test "sqlite invocation rejects legacy flags and suppresses a hostile sqliterc" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("engine-sqlite-cli")?
+        defer std.r#test.TempDir.close(move temp)?
+        // A wrapper around the real sqlite3 that fails on the nonexistent legacy
+        // flags this library once passed, and that requires the -init /dev/null
+        // guard which keeps a user ~/.sqliterc from corrupting -json output.
+        let wrapper = temp.join("sqlite3")?
+        std.sys.write_text(wrapper,
+            "#!/bin/sh\nfor a in \"$$@\"; do\n  case \"$$a\" in\n    -noinit|-ifexists) echo \"forbidden legacy sqlite3 flag\" >&2; exit 125 ;;\n  esac\ndone\ncase \" $$* \" in\n  *\" -init /dev/null \"*) exec sqlite3 \"$$@\" ;;\n  *) echo \"missing -init /dev/null guard\" >&2; exit 126 ;;\nesac\n")?
+        let fd = std.sys.Fs.open(wrapper, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 0o700)?
+        let db = create(temp.join("collection.db")?, wrapper)?
+        let id = insert_track(db, "one.mp3", "one.mp3", .None)?
+        assert track_json(db, id)?.contains("one.mp3")
+        let snapshot_path = temp.join("copy.db")?
+        snapshot(db, snapshot_path)?
+        assert track_json(open(snapshot_path, false, wrapper)?, id)?.contains("one.mp3")
     }
 }
